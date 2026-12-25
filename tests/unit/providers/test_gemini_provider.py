@@ -36,6 +36,7 @@ from any_llm.providers.gemini.utils import (
     _supports_multimodal_function_responses,
 )
 from any_llm.providers.vertexai import VertexaiProvider
+from any_llm.tools import callable_to_tool
 from any_llm.types.audio import AudioSpeechParams
 from any_llm.types.completion import (
     ChatCompletion,
@@ -1986,6 +1987,120 @@ def test_convert_tool_spec_basic_mapping() -> None:
     assert tools[0].function_declarations[0].parameters.properties["mode"].type == "STRING"  # type: ignore[union-attr, index]
     assert tools[0].function_declarations[0].parameters.properties["config"].type == "OBJECT"  # type: ignore[union-attr, index]
     assert "additionalProperties" not in tools[0].function_declarations[0].parameters.properties["config"]  # type: ignore[union-attr, index]
+
+
+def _record_answer(answer: StructuredAnswer) -> str:
+    """Record a structured answer."""
+    return answer.answer
+
+
+@pytest.mark.parametrize(
+    ("tool", "expected_parameters"),
+    [
+        pytest.param(
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "location": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                                "required": ["city"],
+                            },
+                        },
+                        "required": ["location"],
+                    },
+                },
+            },
+            None,
+            id="nested-object",
+        ),
+        pytest.param(
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"unit": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+                    },
+                },
+            },
+            None,
+            id="any-of",
+        ),
+        pytest.param(
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"unit": {"oneOf": [{"type": "string"}, {"type": "integer"}]}},
+                    },
+                },
+            },
+            None,
+            id="one-of",
+        ),
+        pytest.param(callable_to_tool(_record_answer), None, id="callable"),
+        pytest.param(
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"unit": {"type": "string", "required": True}},
+                    },
+                },
+            },
+            {"type": "OBJECT", "properties": {"unit": {"type": "STRING", "description": ""}}, "required": []},
+            id="stray-required",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_completion_preserves_tool_parameter_structure(
+    tool: dict[str, Any], expected_parameters: dict[str, Any] | None
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=_make_gemini_response([types.Part(text="ok")], types.FinishReason.STOP).model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+            ),
+        )
+
+    provider = GeminiProvider(
+        api_key="fake",
+        http_options=types.HttpOptions(async_client_args={"transport": httpx.MockTransport(handler)}),
+    )
+    try:
+        await provider.acompletion(
+            model="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=[tool],
+        )
+    finally:
+        await provider.client.aio.aclose()
+
+    declaration = requests[0]["tools"][0]["functionDeclarations"][0]
+    schema = declaration.get("parameters_json_schema", declaration.get("parametersJsonSchema"))
+    if expected_parameters is None:
+        assert schema == tool["function"]["parameters"]
+        assert "parameters" not in declaration
+    else:
+        assert schema is None
+        assert declaration["parameters"] == expected_parameters
 
 
 def test_convert_tool_spec_none_parameters() -> None:

@@ -128,12 +128,17 @@ def _convert_tool_spec(tools: list[dict[str, Any] | Any], provider_name: str) ->
         function = tool["function"]
         params: dict[str, Any] = function.get("parameters") or {}
 
-        if _has_json_schema_refs(params) or _has_type_unions(params):
+        param_schemas = params.get("properties") or {}
+        if (
+            _has_json_schema_refs(params)
+            or _has_type_unions(params)
+            or any({"properties", "anyOf", "oneOf"}.intersection(schema) for schema in param_schemas.values())
+        ):
             function_declarations.append(_raw_function_declaration(function, params))
             continue
 
         properties: dict[str, dict[str, Any]] = {}
-        for param_name, param_info in (params.get("properties") or {}).items():
+        for param_name, param_info in param_schemas.items():
             prop: dict[str, Any] = {
                 "type": param_info.get("type", "string"),
                 "description": param_info.get("description", ""),
